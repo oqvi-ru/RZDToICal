@@ -1,0 +1,9 @@
+services:
+  rail-calendar:
+    build: .
+    restart: unless-stopped
+    env_file: .env
+    volumes:
+      - rail-data:/data
+volumes:
+  rail-data:
