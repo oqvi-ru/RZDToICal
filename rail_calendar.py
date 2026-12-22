@@ -7,6 +7,7 @@ import os
 import re
 import sqlite3
 import time
+import traceback
 import urllib.request
 from datetime import datetime, timedelta, timezone
 from email import policy
@@ -17,6 +18,23 @@ from pathlib import Path
 from pypdf import PdfReader
 
 LOG = logging.getLogger("rail-calendar")
+KNOWN_ERRORS = {
+    "Invalid UTC offset", "Missing station time zone",
+    "Refund without an electronic ticket number", "Unrecognized purchase PDF layout",
+    "Missing route", "Arrival must follow departure", "Duplicate calendar name",
+    "Configured calendar not found", "Missing UIDVALIDITY", "Message unavailable",
+    "IMAP operation failed",
+}
+
+
+def diagnostic(exc):
+    # Avoid logging exception text from external services or ticket contents.
+    frames = traceback.extract_tb(exc.__traceback__)[-3:]
+    location = " > ".join(f"{Path(f.filename).name}:{f.lineno} {f.name}" for f in frames)
+    reason = str(exc) if type(exc) is ValueError and str(exc) in KNOWN_ERRORS else type(exc).__name__
+    return f"{reason} [{location}]"
+
+
 UTC = timezone.utc
 DATE_TIME = re.compile(r"(\d{2}:\d{2})\s+(\d{2}\.\d{2}\.\d{4})")
 REFUNDED = re.compile(r"Оформлен\s+возврат|E-ticket status\s+Refunded", re.I)
@@ -336,7 +354,7 @@ def process_messages(imap, db, validity):
             with db:
                 db.execute("UPDATE messages SET done=1 WHERE validity=? AND uid=?", (validity, row["uid"]))
         except Exception as exc:
-            LOG.warning("Message UID %s failed (%s); retry scheduled", row["uid"], type(exc).__name__)
+            LOG.warning("Message UID %s failed (%s); retry scheduled", row["uid"], diagnostic(exc))
             with db:
                 db.execute("UPDATE messages SET attempts=attempts+1,due=? WHERE validity=? AND uid=?",
                            (time.time() + retry_delay(row["attempts"]), validity, row["uid"]))
@@ -385,7 +403,7 @@ def main():
                 validity = discover(imap, db)
                 process_messages(imap, db, validity)
         except Exception as exc:
-            LOG.warning("Mail cycle failed (%s)", type(exc).__name__)
+            LOG.warning("Mail cycle failed (%s)", diagnostic(exc))
         try:
             send_notifications(db)
         except Exception as exc:
