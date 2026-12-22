@@ -79,6 +79,10 @@ BARCODE_LINE = re.compile(
     r"(\d{1,4}[А-ЯЁA-Z]{0,2})\s+\d{2}\.\d{2}\.\d{4}\s+\d{2}:\d{2}"
     r"\s+(\d{2}[А-ЯЁA-Z]?)\s+(\d{1,3})\s+(.+?)\s+[А-ЯЁA-Z]{1,3}\s*\d{5,}"
 )
+TICKET_DETAIL_LINE = re.compile(
+    r"(?m)^(\d{1,4}[А-ЯЁA-Z]{0,2}) +\d{2}\.\d{2}\.\d{4} +\d{2}:\d{2}"
+    r" +(\d{2}[А-ЯЁA-Z]?) +(\d{1,3}) +([^\n]+)$"
+)
 
 
 def clean_text(text):
@@ -115,6 +119,51 @@ def local_datetime(match, following):
     return datetime.strptime(match[2] + " " + match[1], "%d.%m.%Y %H:%M").replace(tzinfo=zone)
 
 
+def visible_station(section, arrival=False):
+    marker = re.search(r"Часовой пояс\s+(.+)", section, re.I | re.S)
+    if not marker:
+        return None
+    value = marker[1]
+    if arrival:
+        boundary = re.search(r"\n(?:ПАСПОРТ|ПН\s|СВИДЕТЕЛЬСТВО|УДОСТОВЕРЕНИЕ)", value)
+        if not boundary:
+            return None
+        value = value[:boundary.start()]
+    lines = value.strip().splitlines()
+    if not 1 <= len(lines) <= 3:
+        return None
+    if len(lines) > 1 and len(lines[0]) == 1:
+        lines = [lines[0] + lines[1], *lines[2:]]
+    station = " ".join(lines).strip()
+    if len(station) > 80 or not re.fullmatch(r"[А-ЯЁа-яёA-Za-z0-9 ()-]+", station):
+        return None
+    return station
+
+
+def purchase_details(text, barcode, dates):
+    if barcode:
+        route = re.split(r"\s+-\s+", barcode[4], maxsplit=1)
+        if len(route) == 2:
+            return barcode[1], barcode[2], barcode[3], route[0], route[1]
+    for line in TICKET_DETAIL_LINE.finditer(text):
+        route_text = re.split(r"\s+[А-ЯЁA-Z]{1,3}\s*\d{5,}", line[4], maxsplit=1)[0]
+        route = re.split(r"\s+(?:-|→|->)\s+", route_text, maxsplit=1)
+        if len(route) == 2 and all(route):
+            return line[1], line[2], line[3], route[0], route[1]
+    if len(dates) < 2:
+        return None
+    fields = re.search(
+        r"ПОЕЗД\s+ВАГОН\s+МЕСТО\s+(\d{1,4}[А-ЯЁA-Z]{0,2})"
+        r"\s+(\d{2}[А-ЯЁA-Z]?)\s+(\d{1,3})", text
+    )
+    if fields:
+        origin = visible_station(text[dates[0].end():dates[1].start()])
+        destination = visible_station(text[dates[1].end():], arrival=True)
+        if origin and destination:
+            return fields[1], fields[2], fields[3], origin, destination
+    return None
+
+
 def parse_page(text, subject=""):
     text = clean_text(text)
     if REFUNDED.search(text) or "возврат билета" in subject.lower():
@@ -128,10 +177,11 @@ def parse_page(text, subject=""):
     barcode = BARCODE_LINE.search(text)
     passenger = re.search(r"(?:RUS|[A-Z]{3})\s+[МЖMF]\s+([А-ЯЁ-]+ [А-ЯЁ-]+)\s+([А-ЯЁ-]+)", text)
     dates = list(DATE_TIME.finditer(text))
+    details = purchase_details(text, barcode, dates)
     missing = []
     if not number:
         missing.append("ticket_number")
-    if not barcode:
+    if not details:
         missing.append("route_train_car_seat")
     if not passenger:
         missing.append("passenger")
@@ -139,9 +189,6 @@ def parse_page(text, subject=""):
         missing.append("departure_arrival")
     if missing:
         raise PurchaseLayoutError(missing)
-    route = re.split(r"\s+-\s+", barcode[4], maxsplit=1)
-    if len(route) != 2:
-        raise ValueError("Missing route")
     departure = local_datetime(dates[0], text[dates[0].end():dates[1].start()])
     arrival = local_datetime(dates[1], text[dates[1].end():])
     if arrival <= departure:
@@ -149,8 +196,8 @@ def parse_page(text, subject=""):
     return {
         "kind": "purchase", "ticket": re.sub(r"\s", "", number[1]),
         "passenger": passenger[1] + " " + passenger[2],
-        "train": barcode[1], "car": barcode[2], "seat": barcode[3],
-        "from": route[0], "to": route[1],
+        "train": details[0], "car": details[1], "seat": details[2],
+        "from": details[3], "to": details[4],
         "departure": departure.isoformat(), "arrival": arrival.isoformat(),
     }
 
