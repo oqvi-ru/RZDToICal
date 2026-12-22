@@ -53,11 +53,19 @@ KNOWN_ERRORS = {
 }
 
 
+class PurchaseLayoutError(ValueError):
+    def __init__(self, missing):
+        super().__init__("Unrecognized purchase PDF layout; missing: " + ", ".join(missing))
+
+
 def diagnostic(exc):
     # Avoid logging exception text from external services or ticket contents.
     frames = traceback.extract_tb(exc.__traceback__)[-3:]
     location = " > ".join(f"{Path(f.filename).name}:{f.lineno} {f.name}" for f in frames)
-    reason = str(exc) if type(exc) is ValueError and str(exc) in KNOWN_ERRORS else type(exc).__name__
+    if isinstance(exc, PurchaseLayoutError):
+        reason = str(exc)
+    else:
+        reason = str(exc) if type(exc) is ValueError and str(exc) in KNOWN_ERRORS else type(exc).__name__
     return f"{reason} [{location}]"
 
 
@@ -120,8 +128,17 @@ def parse_page(text, subject=""):
     barcode = BARCODE_LINE.search(text)
     passenger = re.search(r"(?:RUS|[A-Z]{3})\s+[МЖMF]\s+([А-ЯЁ-]+ [А-ЯЁ-]+)\s+([А-ЯЁ-]+)", text)
     dates = list(DATE_TIME.finditer(text))
-    if not number or not barcode or not passenger or len(dates) < 2:
-        raise ValueError("Unrecognized purchase PDF layout")
+    missing = []
+    if not number:
+        missing.append("ticket_number")
+    if not barcode:
+        missing.append("route_train_car_seat")
+    if not passenger:
+        missing.append("passenger")
+    if len(dates) < 2:
+        missing.append("departure_arrival")
+    if missing:
+        raise PurchaseLayoutError(missing)
     route = re.split(r"\s+-\s+", barcode[4], maxsplit=1)
     if len(route) != 2:
         raise ValueError("Missing route")
