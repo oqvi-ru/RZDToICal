@@ -9,6 +9,8 @@ import sqlite3
 import time
 import traceback
 import urllib.request
+import uuid
+from collections import deque
 from datetime import datetime, timedelta, timezone
 from email import policy
 from email.utils import parseaddr
@@ -18,6 +20,30 @@ from pathlib import Path
 from pypdf import PdfReader
 
 LOG = logging.getLogger("rail-calendar")
+LOG_ALERTS = deque()
+
+
+class TelegramLogHandler(logging.Handler):
+    def emit(self, record):
+        message = record.getMessage()
+        # Delivery failures must not produce more messages for the same destination.
+        if record.name == LOG.name and message.startswith(("Telegram delivery failed", "Notification cycle failed")):
+            return
+        # Library warnings can contain full calendar data on subsequent lines.
+        message = message.splitlines()[0] if message else ""
+        message = re.sub(r"https?://\S+", "[URL]", message)
+        message = re.sub(r"\b\d{6,}:[A-Za-z0-9_-]+", "[token]", message)
+        stamp = datetime.fromtimestamp(record.created, UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
+        level = "#Предупреждение" if record.levelno < logging.ERROR else "#ОшибкаЛога"
+        LOG_ALERTS.append(f"#Ошибка {level}\n{stamp}\n{record.name} · {record.levelname}\n{message[:2500]}")
+
+
+def enqueue_log_alerts(db):
+    while LOG_ALERTS:
+        body = LOG_ALERTS[0]
+        with db:
+            db.execute("INSERT INTO outbox(id,body) VALUES (?,?)", ("log:" + uuid.uuid4().hex, body))
+        LOG_ALERTS.popleft()
 KNOWN_ERRORS = {
     "Invalid UTC offset", "Missing station time zone",
     "Refund without an electronic ticket number", "Unrecognized purchase PDF layout",
@@ -288,9 +314,15 @@ class Calendars:
             event.delete()
 
 
+def notification_tags(action, calendar):
+    owner_tag = "#МоиБилеты" if calendar == os.getenv("OWN_CALENDAR", "Поездки") else "#ЧужиеБилеты"
+    action_tag = "#Создано" if action == "created" else "#Возврат"
+    return "#билет " + owner_tag + " " + action_tag
+
+
 def notify_body(action, ticket, calendar):
     heading = "Создано событие" if action == "created" else "Удалено событие, так как билет возвращён"
-    return heading + "\n" + title(ticket) + "\nКалендарь: " + calendar + "\n" + description(ticket)
+    return notification_tags(action, calendar) + "\n" + heading + "\n" + title(ticket) + "\nКалендарь: " + calendar + "\n" + description(ticket)
 
 
 def apply_item(db, calendars, item):
@@ -366,7 +398,13 @@ def send_notifications(db):
     rows = db.execute("SELECT * FROM outbox WHERE sent=0 AND due<=? ORDER BY rowid", (time.time(),)).fetchall()
     for row in rows:
         try:
-            payload = json.dumps({"chat_id": chat_id, "text": row["body"]}).encode()
+            body = row["body"]
+            if row["id"].startswith(("created:", "deleted:")) and not body.startswith("#"):
+                calendar_line = next((line for line in body.splitlines() if line.startswith("Календарь: ")), "")
+                calendar = calendar_line.removeprefix("Календарь: ")
+                action = "created" if row["id"].startswith("created:") else "deleted"
+                body = notification_tags(action, calendar) + "\n" + body
+            payload = json.dumps({"chat_id": chat_id, "text": body}).encode()
             request = urllib.request.Request(
                 "https://api.telegram.org/bot" + token + "/sendMessage",
                 data=payload, headers={"Content-Type": "application/json"}, method="POST",
@@ -376,6 +414,10 @@ def send_notifications(db):
                     raise RuntimeError("Telegram rejected message")
             with db:
                 db.execute("UPDATE outbox SET sent=1 WHERE id=?", (row["id"],))
+                if row["attempts"] and not row["id"].startswith("delivery:"):
+                    db.execute("INSERT INTO outbox(id,body) VALUES (?,?)",
+                               ("delivery:" + uuid.uuid4().hex,
+                                f"#Ошибка\nДоставка в Telegram восстановлена. Неудачных попыток для сообщения: {row['attempts']}."))
         except Exception as exc:
             LOG.warning("Telegram delivery failed (%s); retry scheduled", type(exc).__name__)
             with db:
@@ -395,6 +437,9 @@ def main():
         if not os.getenv(key):
             raise SystemExit("Missing environment variable: " + key)
     db = database()
+    handler = TelegramLogHandler(level=logging.WARNING)
+    logging.getLogger().addHandler(handler)
+    logging.captureWarnings(True)
     interval = max(30, int(os.getenv("POLL_SECONDS", "120")))
     while True:
         try:
@@ -405,6 +450,7 @@ def main():
         except Exception as exc:
             LOG.warning("Mail cycle failed (%s)", diagnostic(exc))
         try:
+            enqueue_log_alerts(db)
             send_notifications(db)
         except Exception as exc:
             LOG.warning("Notification cycle failed (%s)", type(exc).__name__)
