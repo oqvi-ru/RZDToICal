@@ -1,5 +1,6 @@
 import argparse
 import email
+import hashlib
 import imaplib
 import json
 import logging
@@ -35,14 +36,28 @@ class TelegramLogHandler(logging.Handler):
         message = re.sub(r"\b\d{6,}:[A-Za-z0-9_-]+", "[token]", message)
         stamp = datetime.fromtimestamp(record.created, UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
         level = "#Предупреждение" if record.levelno < logging.ERROR else "#ОшибкаЛога"
-        LOG_ALERTS.append(f"#Ошибка {level}\n{stamp}\n{record.name} · {record.levelname}\n{message[:2500]}")
+        key = record.name + ":" + message
+        if record.name == LOG.name and message.startswith("Mail cycle failed"):
+            key = "mail-cycle"
+        fingerprint = hashlib.sha256(key.encode()).hexdigest()
+        body = f"#Ошибка {level}\n{stamp}\n{record.name} · {record.levelname}\n{message[:2500]}"
+        LOG_ALERTS.append((fingerprint, body))
 
 
 def enqueue_log_alerts(db):
+    interval = max(60, int(os.getenv("ERROR_ALERT_INTERVAL_SECONDS", "3600")))
     while LOG_ALERTS:
-        body = LOG_ALERTS[0]
+        fingerprint, body = LOG_ALERTS[0]
+        now = time.time()
         with db:
-            db.execute("INSERT INTO outbox(id,body) VALUES (?,?)", ("log:" + uuid.uuid4().hex, body))
+            previous = db.execute("SELECT * FROM log_throttle WHERE fingerprint=?", (fingerprint,)).fetchone()
+            if previous and now - previous["last_at"] < interval:
+                db.execute("UPDATE log_throttle SET suppressed=suppressed+1 WHERE fingerprint=?", (fingerprint,))
+            else:
+                if previous and previous["suppressed"]:
+                    body += f"\nПовторов за период: {previous['suppressed']}."
+                db.execute("INSERT INTO outbox(id,body) VALUES (?,?)", ("log:" + uuid.uuid4().hex, body))
+                db.execute("INSERT OR REPLACE INTO log_throttle VALUES (?,?,0)", (fingerprint, now))
         LOG_ALERTS.popleft()
 KNOWN_ERRORS = {
     "Invalid UTC offset", "Missing station time zone",
@@ -255,7 +270,14 @@ def database():
         CREATE TABLE IF NOT EXISTS outbox (
             id TEXT PRIMARY KEY, body TEXT NOT NULL, attempts INTEGER DEFAULT 0,
             due REAL DEFAULT 0, sent INTEGER DEFAULT 0);
+        CREATE TABLE IF NOT EXISTS log_throttle (
+            fingerprint TEXT PRIMARY KEY, last_at REAL NOT NULL, suppressed INTEGER NOT NULL);
     """)
+    with db:
+        if not meta_get(db, "log_throttle_v1"):
+            # Retire old queued log alerts without touching ticket notifications.
+            db.execute("UPDATE outbox SET sent=2 WHERE sent=0 AND id LIKE 'log:%'")
+            meta_set(db, "log_throttle_v1", "1")
     return db
 
 
@@ -505,20 +527,29 @@ def main():
     logging.getLogger().addHandler(handler)
     logging.captureWarnings(True)
     interval = max(30, int(os.getenv("POLL_SECONDS", "120")))
+    mail_failures = 0
     while True:
         try:
             with imaplib.IMAP4_SSL("imap.yandex.ru", 993, timeout=60) as imap:
                 imap.login(os.environ["YANDEX_EMAIL"], os.environ["YANDEX_APP_PASSWORD"])
                 validity = discover(imap, db)
                 process_messages(imap, db, validity)
+            if mail_failures:
+                with db:
+                    db.execute("INSERT INTO outbox(id,body) VALUES (?,?)",
+                               ("recovery:" + uuid.uuid4().hex,
+                                "#Ошибка #Восстановлено\nСоединение с Яндекс Почтой восстановлено."))
+                mail_failures = 0
         except Exception as exc:
+            mail_failures += 1
             LOG.warning("Mail cycle failed (%s)", diagnostic(exc))
         try:
             enqueue_log_alerts(db)
             send_notifications(db)
         except Exception as exc:
             LOG.warning("Notification cycle failed (%s)", type(exc).__name__)
-        time.sleep(interval)
+        delay = max(interval, min(1800, 30 * 2 ** min(mail_failures, 6))) if mail_failures else interval
+        time.sleep(delay)
 
 
 if __name__ == "__main__":
