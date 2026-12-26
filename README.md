@@ -86,6 +86,27 @@ docker compose down
 
 Обычная остановка сохраняет состояние в volume.
 
+## Резервные копии .env на сервере
+
+Для установки на сервере с проектом в `/root/RZDToICal` установите таймер от root.
+
+```sh
+install -m 0644 ops/rzd-env-backup.service /etc/systemd/system/rzd-env-backup.service
+install -m 0644 ops/rzd-env-backup.timer /etc/systemd/system/rzd-env-backup.timer
+systemctl daemon-reload
+systemctl enable --now rzd-env-backup.timer
+```
+
+Таймер сохраняет изменившийся полный `.env` каждые 5 минут в `/root/.local/state/RZDToICal/env-backups`. Пустой или неполный файл пропускается. Последняя копия находится в `latest.env`, предыдущие имеют дату в имени. Копии содержат пароли и токены в открытом виде, доступны root и хранятся на том же сервере.
+
+Чтобы восстановить последнюю копию, выполните от root
+
+```sh
+install -m 0600 /root/.local/state/RZDToICal/env-backups/latest.env /root/RZDToICal/.env
+```
+
+Запустить копирование сразу можно через `systemctl start rzd-env-backup.service`.
+
 ## Диагностика
 
 Уведомления о билетах содержат метки `#билет`, `#МоиБилеты` или `#ЧужиеБилеты` и `#Создано` или `#Возврат`.

@@ -1,0 +1,10 @@
+[Unit]
+Description=Periodically back up RZDToICal environment
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=5min
+Unit=rzd-env-backup.service
+
+[Install]
+WantedBy=timers.target

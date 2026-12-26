@@ -1,0 +1,8 @@
+[Unit]
+Description=Back up RZDToICal environment
+ConditionPathExists=/root/RZDToICal/.env
+
+[Service]
+Type=oneshot
+UMask=0077
+ExecStart=/usr/bin/python3 /root/RZDToICal/ops/backup_env.py /root/RZDToICal/.env /root/.local/state/RZDToICal/env-backups
