@@ -3,6 +3,13 @@ services:
     build: .
     restart: unless-stopped
     env_file: .env
+    environment:
+      YANDEX_EMAIL: "${YANDEX_EMAIL:?Set YANDEX_EMAIL in .env}"
+      YANDEX_APP_PASSWORD: "${YANDEX_APP_PASSWORD:?Set YANDEX_APP_PASSWORD in .env}"
+      ICLOUD_EMAIL: "${ICLOUD_EMAIL:?Set ICLOUD_EMAIL in .env}"
+      ICLOUD_APP_PASSWORD: "${ICLOUD_APP_PASSWORD:?Set ICLOUD_APP_PASSWORD in .env}"
+      TELEGRAM_BOT_TOKEN: "${TELEGRAM_BOT_TOKEN:?Set TELEGRAM_BOT_TOKEN in .env}"
+      TELEGRAM_CHAT_ID: "${TELEGRAM_CHAT_ID:?Set TELEGRAM_CHAT_ID in .env}"
     volumes:
       - rail-data:/data
 volumes:
