@@ -16,7 +16,7 @@
 
 Включите IMAP и создайте пароль приложения для [Яндекс Почты](https://yandex.ru/support/yandex-360/customers/mail/ru/mail-clients/others.html). Для iCloud создайте [пароль приложения Apple](https://support.apple.com/en-us/102654).
 
-Создайте бота через BotFather и отправьте ему `/start`. ID личного чата можно получить из ответа [getUpdates](https://core.telegram.org/bots/api#getupdates) в поле `message.chat.id`.
+Создайте бота через BotFather и отправьте ему `/start`. Свой ID для `TELEGRAM_CHAT_ID` можно узнать в Telegram у [@userinfobot](https://t.me/userinfobot).
 
 ## Установка
 
