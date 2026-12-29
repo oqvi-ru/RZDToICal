@@ -272,6 +272,8 @@ def database():
             due REAL DEFAULT 0, sent INTEGER DEFAULT 0);
         CREATE TABLE IF NOT EXISTS log_throttle (
             fingerprint TEXT PRIMARY KEY, last_at REAL NOT NULL, suppressed INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS error_messages (
+            message_id INTEGER PRIMARY KEY, sent_at REAL NOT NULL);
     """)
     with db:
         if not meta_get(db, "log_throttle_v1"):
@@ -496,9 +498,13 @@ def send_notifications(db):
                 data=payload, headers={"Content-Type": "application/json"}, method="POST",
             )
             with urllib.request.urlopen(request, timeout=30) as response:
-                if not json.load(response).get("ok"):
+                result = json.load(response)
+                if not result.get("ok"):
                     raise RuntimeError("Telegram rejected message")
             with db:
+                if body.startswith("#Ошибка") or body.startswith("#Восстановлено"):
+                    db.execute("INSERT OR REPLACE INTO error_messages VALUES (?,?)",
+                               (result["result"]["message_id"], time.time()))
                 db.execute("UPDATE outbox SET sent=1 WHERE id=?", (row["id"],))
                 if row["attempts"] and not row["id"].startswith("delivery:"):
                     db.execute("INSERT INTO outbox(id,body) VALUES (?,?)",
@@ -509,6 +515,49 @@ def send_notifications(db):
             with db:
                 db.execute("UPDATE outbox SET attempts=attempts+1,due=? WHERE id=?",
                            (time.time() + retry_delay(row["attempts"]), row["id"]))
+
+
+def telegram_call(method, payload):
+    token = os.environ["TELEGRAM_BOT_TOKEN"]
+    request = urllib.request.Request(
+        "https://api.telegram.org/bot" + token + "/" + method,
+        data=json.dumps(payload).encode(),
+        headers={"Content-Type": "application/json"}, method="POST",
+    )
+    with urllib.request.urlopen(request, timeout=20) as response:
+        result = json.load(response)
+    if not result.get("ok"):
+        raise RuntimeError("Telegram rejected request")
+    return result["result"]
+
+
+def handle_commands(db):
+    chat_id = os.environ["TELEGRAM_CHAT_ID"]
+    offset = int(meta_get(db, "telegram_offset") or 0)
+    updates = telegram_call("getUpdates", {"offset": offset, "timeout": 0, "allowed_updates": ["message"]})
+    for update in updates:
+        message = update.get("message", {})
+        chat = message.get("chat", {})
+        sender = message.get("from", {})
+        command = (message.get("text") or "").split()
+        if (str(chat.get("id")) == chat_id and chat.get("type") == "private"
+                and str(sender.get("id")) == chat_id and command
+                and command[0].split("@")[0] == "/clear_errors"):
+            rows = db.execute("SELECT message_id,sent_at FROM error_messages").fetchall()
+            removed = 0
+            for row in rows:
+                if time.time() - row["sent_at"] >= 48 * 3600:
+                    continue
+                try:
+                    telegram_call("deleteMessage", {"chat_id": chat_id, "message_id": row["message_id"]})
+                except Exception:
+                    continue
+                with db:
+                    db.execute("DELETE FROM error_messages WHERE message_id=?", (row["message_id"],))
+                removed += 1
+            telegram_call("sendMessage", {"chat_id": chat_id, "text": f"Удалено уведомлений об ошибках: {removed}."})
+        with db:
+            meta_set(db, "telegram_offset", update["update_id"] + 1)
 
 
 def sync_mail(db):
@@ -580,6 +629,7 @@ def main():
         try:
             enqueue_log_alerts(db)
             send_notifications(db)
+            handle_commands(db)
         except Exception as exc:
             LOG.warning("Notification cycle failed (%s)", type(exc).__name__)
         delay = max(interval, min(1800, 30 * 2 ** min(mail_failures, 6))) if mail_failures else interval
