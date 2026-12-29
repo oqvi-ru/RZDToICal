@@ -28,7 +28,7 @@ class TelegramLogHandler(logging.Handler):
     def emit(self, record):
         message = record.getMessage()
         # Delivery failures must not produce more messages for the same destination.
-        if record.name == LOG.name and message.startswith(("Telegram delivery failed", "Notification cycle failed")):
+        if record.name == LOG.name and message.startswith(("Telegram delivery failed", "Notification cycle failed", "Mail cycle failed")):
             return
         # Library warnings can contain full calendar data on subsequent lines.
         message = message.splitlines()[0] if message else ""
@@ -511,6 +511,23 @@ def send_notifications(db):
                            (time.time() + retry_delay(row["attempts"]), row["id"]))
 
 
+def sync_mail(db):
+    imap = imaplib.IMAP4_SSL("imap.yandex.ru", 993, timeout=30)
+    try:
+        imap.login(os.environ["YANDEX_EMAIL"], os.environ["YANDEX_APP_PASSWORD"])
+        validity = discover(imap, db)
+        process_messages(imap, db, validity)
+    finally:
+        # A dropped connection during logout must not mark a completed sync failed.
+        try:
+            imap.logout()
+        except (OSError, imaplib.IMAP4.error):
+            try:
+                imap.shutdown()
+            except OSError:
+                pass
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--inspect-pdf", metavar="PATH", help="Print extracted ticket fields without connecting")
@@ -527,22 +544,39 @@ def main():
     logging.getLogger().addHandler(handler)
     logging.captureWarnings(True)
     interval = max(30, int(os.getenv("POLL_SECONDS", "120")))
-    mail_failures = 0
+    mail_failures = int(meta_get(db, "mail_failures") or 0)
+    mail_successes = 0
     while True:
         try:
-            with imaplib.IMAP4_SSL("imap.yandex.ru", 993, timeout=60) as imap:
-                imap.login(os.environ["YANDEX_EMAIL"], os.environ["YANDEX_APP_PASSWORD"])
-                validity = discover(imap, db)
-                process_messages(imap, db, validity)
-            if mail_failures:
+            for attempt in range(2):
+                try:
+                    sync_mail(db)
+                    break
+                except (OSError, imaplib.IMAP4.abort):
+                    if attempt:
+                        raise
+                    time.sleep(3)
+            mail_successes += 1
+            mail_failures = 0
+            with db:
+                meta_set(db, "mail_failures", 0)
+            if mail_successes >= 2 and meta_get(db, "mail_alert_open") == "1":
                 with db:
                     db.execute("INSERT INTO outbox(id,body) VALUES (?,?)",
                                ("recovery:" + uuid.uuid4().hex,
-                                "#Ошибка #Восстановлено\nСоединение с Яндекс Почтой восстановлено."))
-                mail_failures = 0
+                                "#Восстановлено\nСоединение с Яндекс Почтой стабильно работает."))
+                    meta_set(db, "mail_alert_open", 0)
         except Exception as exc:
             mail_failures += 1
+            mail_successes = 0
             LOG.warning("Mail cycle failed (%s)", diagnostic(exc))
+            with db:
+                meta_set(db, "mail_failures", mail_failures)
+                if mail_failures >= 3 and meta_get(db, "mail_alert_open") != "1":
+                    db.execute("INSERT INTO outbox(id,body) VALUES (?,?)",
+                               ("mail-outage:" + uuid.uuid4().hex,
+                                "#Ошибка\nЯндекс Почта недоступна после трёх попыток. Сервис продолжит подключаться."))
+                    meta_set(db, "mail_alert_open", 1)
         try:
             enqueue_log_alerts(db)
             send_notifications(db)
